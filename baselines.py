@@ -10,14 +10,14 @@ class EEGNet(nn.Module):
     """EEGNet implementation based on https://iopscience.iop.org/article/10.1088/1741-2552/aace8c/pdf.
     Assumes sampling frequency of 128 for kernel size choices. Uses odd kernel sizes to fit paddings."""
 
-    def __init__(self, in_shape, n_out, dropout=0.25):
+    def __init__(self, in_shape, n_out, dropout=0.25, n_filters=4):
         super(EEGNet, self).__init__()
         self.in_shape = in_shape  # (electrodes, time)
         self.n_out = n_out
         self.dropout = dropout
 
         # Model size parameters
-        self.n_filters = 4
+        self.n_filters = n_filters
         self.n_spatial = 2
 
         # Block 1: kernel 1/2 of sampling freq + 1
@@ -209,7 +209,7 @@ class ShallowConvNet(nn.Module):
 class SPDNet(nn.Module):
     """SPDNet implementation based on https://ojs.aaai.org/index.php/AAAI/article/view/10866"""
 
-    def __init__(self, in_shape, n_out, dropout=0.5):
+    def __init__(self, in_shape, n_out, dropout=0.5, n_hidden=14):
         super(SPDNet, self).__init__()
         self.in_shape = in_shape  # (electrodes, time)
         self.n_out = n_out
@@ -217,7 +217,7 @@ class SPDNet(nn.Module):
 
         # Model size parameters
         self.n_filters = 1  # only supports 1 filter with 1.8.1 implementation
-        self.n_hidden = 14
+        self.n_hidden = n_hidden
 
         # BiMap layers (orthogonal weight init)
         self.stiefel = geoopt.Stiefel()

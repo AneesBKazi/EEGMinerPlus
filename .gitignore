@@ -1,0 +1,9 @@
+# Data, outputs and local files (code only in git)
+prepared/
+runs/
+results/
+__pycache__/
+*.pyc
+.vscode/
+*.pkl
+*.npz
