@@ -3,6 +3,7 @@
 * Creative Commons Attribution-NonCommercial 4.0 International (CC BY-NC 4.0)
 * Patent GB2609265 - Learnable filters for eeg classification
 * https://www.ipo.gov.uk/p-ipsum/Case/ApplicationNumber/GB2113420.0
+Newfiles added-Anees B Kazi
 """
 
 import numpy as np
