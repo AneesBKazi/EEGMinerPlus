@@ -39,6 +39,8 @@ from eeg_data_AI import (load_prepared, make_subject_folds, fold_indices, oversa
                       read_json)
 
 EEGMINER = ['mag', 'corr', 'plv']
+# Montage-agnostic EEGminer on 19 virtual 10-20 sites (eegminer_plus_AI.py); same training recipe.
+VIRTUAL_MODELS = ['vmag', 'vcorr', 'vplv']
 BASELINES = ['shallownet', 'eegnet', 'syncnet', 'spdnet']
 
 # Task presets from the paper. window_sec None = whole trials (MyBrainTunes 30 s trials).
@@ -72,7 +74,8 @@ def resolve_config(args, ds):
     task = ds['task']
     cfg = dict(TASKS.get(task, GENERIC_TASK))
     m = args.model
-    if m in EEGMINER:
+    if m in EEGMINER or m in VIRTUAL_MODELS:
+        m = m.lstrip('v') if m in VIRTUAL_MODELS else m
         cfg.update(optimizer='sgd', lr=2e-3, batch_size=256, loss='mse')
         # L1 (lasso) penalty, paper sec. 3.5. The PLV value is not reported; we use 3e-3.
         cfg['l1'] = 2e-3 if m == 'mag' else (3e-2 if (m == 'corr' and task == 'emotion') else 3e-3)
@@ -91,13 +94,19 @@ def resolve_config(args, ds):
     return cfg
 
 
-def build_model(name, in_shape, task, fs=128.):
-    """in_shape = [channels, time samples]. EEGminer models assume fs = 128 Hz."""
-    if name in EEGMINER and fs != 128:
+def build_model(name, in_shape, task, fs=128., ch_names=None):
+    """in_shape = [channels, time samples]. EEGminer models assume fs = 128 Hz.
+    Virtual-montage models (vmag/vcorr/vplv) also need the channel names."""
+    if (name in EEGMINER or name in VIRTUAL_MODELS) and fs != 128:
         raise ValueError(f'EEGminer models assume 128 Hz input; data is {fs:g} Hz. '
                          'Re-run prepare_data_AI.py with --target-fs 128.')
     from EEGminer import MagEEGminer, CorrEEGminer, PLVEEGminer
     from baselines import ShallowConvNet, EEGNet, SyncNet, SPDNet
+    if name in VIRTUAL_MODELS:
+        from eegminer_plus_AI import EEGminerPlus
+        if ch_names is None:
+            raise ValueError(f'{name} needs the channel names of the dataset')
+        return EEGminerPlus(name[1:], in_shape, 1, list(ch_names), fs).float()
     if name == 'mag':
         model = MagEEGminer(in_shape, 1)
     elif name == 'corr':
@@ -111,7 +120,8 @@ def build_model(name, in_shape, task, fs=128.):
     elif name == 'syncnet':
         model = SyncNet(in_shape, 1, dropout=0.25 if task == 'emotion' else 0.)
     elif name == 'spdnet':
-        model = SPDNet(in_shape, 1, n_hidden=16 if task == 'emotion' else 14)
+        # BiMap layers need n_hidden <= channels (datasets with < 14 channels, e.g. ICU 8, PhysioNet 4)
+        model = SPDNet(in_shape, 1, n_hidden=min(16 if task == 'emotion' else 14, in_shape[0]))
     else:
         raise ValueError(name)
     # The filter module builds float64 tensors from numpy; cast everything to float32.
@@ -140,7 +150,7 @@ def spdnet_prefilter(data, fs):
 
 
 @torch.no_grad()
-def predict_recordings(model, data, indices, w, batch_size=256):
+def predict_recordings(model, data, indices, w, batch_size=64):  # 256 ran out of GPU memory (shallownet, 128 channels)
     """Average window predictions per recording. data: list of (C, T) tensors on the model device."""
     model.eval()
     jobs = [(k, s) for k, i in enumerate(indices) for s in eval_window_starts(data[i].shape[-1], w)]
@@ -161,7 +171,13 @@ def train_fold(fold, ds, data, train_idx, val_idx, cfg, args, out_dir, device):
     torch.manual_seed(args.seed + fold)
     labels = ds['label']
     w = window_samples(ds, cfg['window_sec'])
-    model = build_model(args.model, [data[0].shape[0], w], ds['task'], ds['fs']).to(device)
+    model = build_model(args.model, [data[0].shape[0], w], ds['task'], ds['fs'], ds.get('ch_names'))
+    if args.init:
+        from eegminer_plus_AI import load_pretrained_filters
+        n = load_pretrained_filters(model, args.init)
+        if n == 0:
+            raise ValueError(f'No filter parameters loaded from {args.init}')
+    model = model.to(device)
     opt, sched = make_optimizer(model, args.model, cfg)
     criterion = nn.MSELoss() if cfg['loss'] == 'mse' else nn.BCELoss()
     y_all = torch.tensor(labels, dtype=torch.float32, device=device)
@@ -255,7 +271,9 @@ def summarize(out_dir):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--data', required=True, help='prepared dataset from prepare_data_AI.py')
-    ap.add_argument('--model', required=True, choices=EEGMINER + BASELINES)
+    ap.add_argument('--model', required=True, choices=EEGMINER + VIRTUAL_MODELS + BASELINES)
+    ap.add_argument('--init', help='checkpoint (.pt) to initialise the learnable filters from '
+                                   '(pretraining; only filter parameters are copied)')
     ap.add_argument('--out', help='run directory (default runs/<task>_<model>)')
     ap.add_argument('--folds-from', help='reuse folds.json from another run directory (same subject split)')
     ap.add_argument('--n-folds', type=int, default=10)
@@ -297,7 +315,7 @@ def main():
     write_json(out_dir / 'config.json', {'data': str(Path(args.data).resolve()), 'model': args.model,
                                          'task': ds['task'], 'classes': ds.get('classes'),
                                          'fs': ds['fs'], 'n_channels': int(ds['data'][0].shape[0]),
-                                         'seed': args.seed, **cfg})
+                                         'seed': args.seed, 'init': args.init, **cfg})
 
     data = ds['data']
     if args.model == 'spdnet':

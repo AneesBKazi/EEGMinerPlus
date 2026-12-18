@@ -8,3 +8,20 @@ __pycache__/
 *.pkl
 *.npz
 open_access/
+
+# Restricted / patient data: never commit
+tuh_eeg/
+*.edf
+*.bdf
+*.set
+*.fdt
+*.vhdr
+*.eeg
+*.fif
+*.mat
+
+# Unpublished drafts, reports and backups: keep off the public repo
+MICCAI_paper/
+music_paper/
+*.docx
+*.bak_*

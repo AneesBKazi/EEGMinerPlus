@@ -111,7 +111,8 @@ class SyncNet(nn.Module):
         self.t = nn.Parameter(self.t, requires_grad=False)
 
         # Linear Classifier
-        self.n_features = self.n_filters * in_shape[-1] // self.pool_size
+        # Exact size after 'same' conv + max-pool (original n_filters * T // pool is wrong when pool does not divide T)
+        self.n_features = self.n_filters * (in_shape[-1] // self.pool_size)
         self.fc_out = nn.Linear(self.n_features, n_out)
         nn.init.zeros_(self.fc_out.bias)
 
@@ -178,7 +179,9 @@ class ShallowConvNet(nn.Module):
         self.pooling = nn.AvgPool2d((1, 36), stride=(1, 8))
 
         # Linear Classifier
-        self.n_features = self.n_filters * in_shape[-1] // 8 - 200
+        # Exact size after temporal conv (k=13) + avg-pool (36, stride 8); equals the original
+        # n_filters * T // 8 - 200 when T is a multiple of 8 (e.g. 20 s at 128 Hz) but not otherwise.
+        self.n_features = self.n_filters * ((in_shape[-1] - 12 - 36) // 8 + 1)
         self.fc_out = nn.Linear(self.n_features, n_out)
         nn.init.zeros_(self.fc_out.bias)
 
@@ -204,6 +207,48 @@ class ShallowConvNet(nn.Module):
         x = torch.sigmoid(x)
 
         return x
+
+
+class _SymEigFn(torch.autograd.Function):
+    """U f(max(eigenvalue, floor)) U^T of symmetric matrices, f = identity or log.
+
+    Same output as writing it with torch.linalg.eigh, but autograd through eigh divides by the
+    difference of eigenvalues and gives NaN when two are (nearly) equal, which the ReEig clamp and
+    average-referenced EEG both produce. This is the exact gradient (Daleckii-Krein formula):
+    U (L * (U^T G U)) U^T, L_ij = (f(l_i) - f(l_j)) / (l_i - l_j), or f'(l_i) when l_i = l_j.
+    """
+
+    @staticmethod
+    def forward(ctx, x, floor, log):
+        try:
+            val, vec = torch.linalg.eigh(x)
+        except torch.linalg.LinAlgError:
+            # The GPU solver can fail on many near-equal eigenvalues (129-channel data); the CPU
+            # solver in double precision does not. Invalid (NaN / inf) input still raises an error.
+            if not torch.isfinite(x).all():
+                raise
+            val, vec = (t.to(x) for t in torch.linalg.eigh(x.double().cpu()))
+        f = torch.clamp(val, min=floor)
+        f = torch.log(f) if log else f
+        ctx.save_for_backward(val, vec, f)
+        ctx.floor, ctx.log = floor, log
+        return vec @ torch.diag_embed(f) @ vec.transpose(-2, -1)
+
+    @staticmethod
+    def backward(ctx, g):
+        val, vec, f = (t.double() for t in ctx.saved_tensors)
+        g = g.double()
+        g = (g + g.transpose(-2, -1)) / 2
+        df = (val > ctx.floor).double()
+        if ctx.log:
+            df = df / torch.clamp(val, min=ctx.floor)
+        diff = val.unsqueeze(-1) - val.unsqueeze(-2)
+        scale = torch.maximum(val.abs().unsqueeze(-1), val.abs().unsqueeze(-2))
+        tied = diff.abs() <= 1e-6 * scale + 1e-12
+        loewner = torch.where(tied, (df.unsqueeze(-1) + df.unsqueeze(-2)) / 2,
+                              (f.unsqueeze(-1) - f.unsqueeze(-2)) / torch.where(tied, torch.ones_like(diff), diff))
+        vt = vec.transpose(-2, -1)
+        return (vec @ (loewner * (vt @ g @ vec)) @ vt).to(ctx.saved_tensors[0].dtype), None, None
 
 
 class SPDNet(nn.Module):
@@ -247,12 +292,7 @@ class SPDNet(nn.Module):
         Args:
             x (batch, filters, channels, channels)
         """
-        # eval (batch, filters, channels)
-        # evec (batch, filters, channels, channels)
-        eval, evec = torch.linalg.eigh(x)
-        eval = torch.clamp(eval, min=1e-4)  # rectification threshold
-        x = torch.matmul(evec, torch.matmul(torch.diag_embed(eval), evec.transpose(-2, -1)))
-        return x
+        return _SymEigFn.apply(x, 1e-4, False)  # rectification threshold 1e-4
 
     def forward(self, x):
         """x: (batch, electrodes, time)"""
@@ -273,11 +313,7 @@ class SPDNet(nn.Module):
         x = torch.matmul(self.w3.transpose(-2, -1), torch.matmul(x, self.w3))
 
         # LogEig layer
-        # eval (batch, filters, channels)
-        # evec (batch, filters, channels, channels)
-        eval, evec = torch.linalg.eigh(x)
-        eval = torch.log(torch.clamp(eval, min=1e-6))
-        x = torch.matmul(evec, torch.matmul(torch.diag_embed(eval), evec.transpose(-2, -1)))
+        x = _SymEigFn.apply(x, 1e-6, True)
 
         # Classifier
         x = x.reshape(batch, self.n_features)
